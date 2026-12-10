@@ -116,7 +116,10 @@ class ColbaClient:
 
         response = await self.client.get("/api/v1/workflow/processes", params=params)
         response.raise_for_status()
-        return response.json()
+        payload = response.json()
+        if isinstance(payload, dict) and "data" in payload:
+            return payload["data"]
+        return payload
 
     async def list_pending_requests(
         self, limit: int = 50, offset: int = 0
@@ -124,7 +127,10 @@ class ColbaClient:
         params = {"status": "pending", "limit": limit, "offset": offset}
         response = await self.client.get("/api/v1/workflow/requests", params=params)
         response.raise_for_status()
-        return response.json()
+        payload = response.json()
+        if isinstance(payload, dict) and "data" in payload:
+            return payload["data"]
+        return payload
 
     async def get_process_details(self, process_id: str) -> Dict[str, Any]:
         validate_uuid(process_id, "process_id")
@@ -626,7 +632,12 @@ class ColbaClient:
         response.raise_for_status()
         return response.json()
 
-    async def list_blueprints(self, category: Optional[str] = None, query: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def list_blueprints(
+        self,
+        category: Optional[str] = None,
+        query: Optional[str] = None,
+        include_config: bool = False,
+    ) -> List[Dict[str, Any]]:
         await self._ensure_org_id()
         headers = {}
         if self.org_id:
@@ -637,6 +648,8 @@ class ColbaClient:
             params["category"] = category
         if query:
             params["query"] = query
+        if include_config:
+            params["include_config"] = "true"
             
         response = await self.client.get(
             "/api/v1/blueprints/",
@@ -885,6 +898,7 @@ class ColbaClient:
         payload: Optional[Dict[str, Any]] = None,
         concurrency_policy: str = "allow",
         description: Optional[str] = None,
+        working_days_only: bool = False,
         is_active: bool = True,
     ) -> Dict[str, Any]:
         validate_uuid(template_id, "template_id")
@@ -897,6 +911,7 @@ class ColbaClient:
             "timezone": timezone,
             "payload": payload or {},
             "concurrency_policy": concurrency_policy,
+            "working_days_only": working_days_only,
             "is_active": is_active,
         }
         headers = self._build_mutation_headers("create_schedule", body)
@@ -913,6 +928,7 @@ class ColbaClient:
         timezone: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
         concurrency_policy: Optional[str] = None,
+        working_days_only: Optional[bool] = None,
         is_active: Optional[bool] = None,
     ) -> Dict[str, Any]:
         validate_uuid(schedule_id, "schedule_id")
@@ -930,6 +946,8 @@ class ColbaClient:
             body["payload"] = payload
         if concurrency_policy is not None:
             body["concurrency_policy"] = concurrency_policy
+        if working_days_only is not None:
+            body["working_days_only"] = working_days_only
         if is_active is not None:
             body["is_active"] = is_active
         headers = self._build_mutation_headers("update_schedule", body)
@@ -971,9 +989,21 @@ class ColbaClient:
         response.raise_for_status()
         return response.json()
 
-    async def validate_schedule_cron(self, cron_expression: str, timezone: str = "UTC", count: int = 5) -> Dict[str, Any]:
-        body = {"cron_expression": cron_expression, "timezone": timezone, "count": count}
-        response = await self.client.post("/api/v1/schedules/validate-cron", json=body)
+    async def validate_schedule_cron(
+        self,
+        cron_expression: str,
+        timezone: str = "UTC",
+        count: int = 5,
+        working_days_only: bool = False,
+    ) -> Dict[str, Any]:
+        body = {
+            "cron_expression": cron_expression,
+            "timezone": timezone,
+            "count": count,
+            "working_days_only": working_days_only,
+        }
+        await self._ensure_org_id()
+        headers = {"X-Organization-ID": self.org_id} if self.org_id else {}
+        response = await self.client.post("/api/v1/schedules/validate-cron", json=body, headers=headers)
         response.raise_for_status()
         return response.json()
-

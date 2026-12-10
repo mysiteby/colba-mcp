@@ -26,10 +26,10 @@ The MCP server is configured via the following environment variables:
 | Variable | Description | Default Value |
 | :--- | :--- | :--- |
 | `COLBA_API_URL` | Base URL of the running Colba REST API | `http://localhost:9000` |
-| `COLBA_TOKEN` | Your personal API member token (`tk_live_...`) | *Required* |
+| `COLBA_TOKEN` | Your personal Colba MCP token (`tk_mcp_...`) for local stdio | *Required for stdio* |
 
 > [!TIP]
-> You can generate a member API token and a ready-to-use configuration file in the Colba Admin Panel under **Settings → MCP Agent Integration**.
+> Generate a personal MCP token and copy the configuration for your client under **Organization Settings → Integrations → MCP** or **Settings → MCP Agent Integration**.
 
 ---
 
@@ -37,7 +37,25 @@ The MCP server is configured via the following environment variables:
 
 ### 1. Remote Streamable HTTP (recommended)
 
-Agents with native remote MCP support connect to one endpoint:
+The remote server runs with Colba. Connect to its `/api/v1/mcp` endpoint using your personal MCP token.
+
+#### Codex
+
+Codex connects directly over Streamable HTTP. In the desktop app, open the profile menu and select **Open config.toml**. In the IDE extension, select **Codex Settings → Open config.toml**. You can also open `~/.codex/config.toml` in a text editor (`%USERPROFILE%\.codex\config.toml` on Windows).
+
+```toml
+[mcp_servers.colba]
+url = "https://YOUR_COLBA_HOST/api/v1/mcp"
+
+[mcp_servers.colba.http_headers]
+Authorization = "Bearer YOUR_MCP_TOKEN"
+```
+
+After you generate a token, Colba includes it in the copied configuration. Paste the whole block into your personal config. If a server named `colba` already exists, replace its block and its subtables. Keep the file private. Save, restart Codex, and run `/mcp` to check the connection. See the [Codex MCP documentation](https://developers.openai.com/codex/mcp).
+
+#### Cursor and Windsurf
+
+Add the `colba` entry under `mcpServers` in Cursor's `mcp.json` or Windsurf's `mcp_config.json`. The Windsurf example can use `serverUrl` in place of `url`.
 
 ```json
 {
@@ -45,16 +63,18 @@ Agents with native remote MCP support connect to one endpoint:
     "colba": {
       "url": "https://YOUR_COLBA_HOST/api/v1/mcp",
       "headers": {
-        "Authorization": "Bearer tk_mcp_your_token_here"
+        "Authorization": "Bearer YOUR_MCP_TOKEN"
       }
     }
   }
 }
 ```
 
-Do not append `/sse` or `/messages`. The client negotiates MCP `2026-07-28`; the SDK supplies protocol headers and request metadata.
+Use the endpoint exactly as shown. The client and server negotiate the protocol version.
 
-Claude Desktop installations that still need a stdio-to-HTTP bridge can use `mcp-remote`:
+#### Claude Desktop
+
+With Node.js and `npx` installed, add this entry under `mcpServers` in `claude_desktop_config.json` and restart Claude Desktop. The `mcp-remote` bridge uses Streamable HTTP.
 
 ```json
 {
@@ -68,8 +88,11 @@ Claude Desktop installations that still need a stdio-to-HTTP bridge can use `mcp
         "--transport",
         "http-only",
         "--header",
-        "Authorization: Bearer tk_mcp_your_token_here"
-      ]
+        "Authorization:${COLBA_AUTH_HEADER}"
+      ],
+      "env": {
+        "COLBA_AUTH_HEADER": "Bearer YOUR_MCP_TOKEN"
+      }
     }
   }
 }
@@ -99,7 +122,7 @@ Add the following entry to `mcpServers`:
       ],
       "env": {
         "COLBA_API_URL": "http://localhost:9000",
-        "COLBA_TOKEN": "tk_live_your_token_here"
+        "COLBA_TOKEN": "YOUR_MCP_TOKEN"
       }
     }
   }
@@ -124,7 +147,7 @@ Add the following entry to `mcpServers`:
      ```
 4. Add environment variables:
    - `COLBA_API_URL` = `http://localhost:9000`
-   - `COLBA_TOKEN` = `tk_live_your_token_here`
+   - `COLBA_TOKEN` = `YOUR_MCP_TOKEN`
 
 ---
 
@@ -299,9 +322,10 @@ only after that approval is resolved.
 ### 22. `list_blueprints`
 *List all available workflow pipeline blueprints that can be instantiated.*
 * **Parameters**:
-  - `category` (string, optional): Filter by category.
-  - `query` (string, optional): Search query to filter by name.
-* **Example prompt**: *"Show all HR blueprints"*
+  - `category` (string, optional): Filter by primary direction (for example `finance`, `people`, `legal`, `operations`, or `commercial`).
+  - `query` (string, optional): Search names, descriptions, and exact tags; it can be combined with `category`.
+  - `include_config` (boolean, optional): Include full workflow graphs. Defaults to `false`; use `get_blueprint` for one complete graph.
+* **Example prompt**: *"Show all blueprints for People & Workplace"*
 
 ### 23. `get_blueprint`
 *Retrieve the full configuration of a specific pipeline blueprint.*

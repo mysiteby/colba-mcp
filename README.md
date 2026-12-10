@@ -1,47 +1,88 @@
 # Colba Model Context Protocol (MCP) Server
 
-This server implements the Model Context Protocol (MCP) specification for the Colba workflow automation platform, enabling AI agents (e.g., Claude Desktop, Cursor, or custom autonomous agents) to interact with approval requests, processes, and business workflow creation directly on behalf of users.
+Official MCP server for **Colba** (`https://colba.pl`) — JSON-first business process automation, Polish KSeF e-invoicing, human-in-the-loop Telegram & web approvals, and BYOK AI orchestration.
+
+- **Remote MCP Endpoint**: `https://app.colba.pl/api/v1/mcp` (Streamable HTTP)
+- **Registry Manifest**: [`colba_mcp/server.json`](colba_mcp/server.json) (`pl.colba/colba`)
+- **LLM Entrypoint**: https://colba.pl/llms.txt
+- **Full LLM Reference**: https://colba.pl/llms-full.txt
+- **Workflow JSON Schema**: https://colba.pl/schemas/workflow.json
+- **Workflow JSON Guide**: [`colba_mcp/docs/workflow_json_creation.md`](colba_mcp/docs/workflow_json_creation.md)
 
 ---
 
-## 📦 Dependency Installation
+## 1. Quickstart: Remote MCP (Recommended)
 
-The server is written in Python 3.12+ and uses the `mcp` library. We recommend using `uv` for fast, isolated execution.
+Connect directly to the hosted Colba MCP server over Streamable HTTP. Generate a personal MCP token (`tk_mcp_...`) in Colba under **Organization Settings → Integrations → MCP** (or **Settings → MCP Agent Integration**).
 
-### Option 1: Using `uv` (Recommended)
-Ensure `uv` is installed. No pre-installation step is required — `uv` will execute the server and automatically manage dependencies.
-
-### Option 2: Classical Installation via `pip`
-From the directory containing `pyproject.toml`, run:
+### Claude Code
 ```bash
-pip install -e .
+claude mcp add --transport http colba https://app.colba.pl/api/v1/mcp \
+  --header "Authorization: Bearer YOUR_MCP_TOKEN"
+```
+
+### Cursor (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "colba": {
+      "url": "https://app.colba.pl/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### Windsurf (`mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "colba": {
+      "serverUrl": "https://app.colba.pl/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### VS Code / GitHub Copilot (`.vscode/mcp.json`)
+```json
+{
+  "servers": {
+    "colba": {
+      "type": "http",
+      "url": "https://app.colba.pl/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### OpenAI Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.colba]
+url = "https://app.colba.pl/api/v1/mcp"
+
+[mcp_servers.colba.http_headers]
+Authorization = "Bearer YOUR_MCP_TOKEN"
 ```
 
 ---
 
-## ⚙️ Environment Variables Configuration
+## 2. Local `stdio` Mode (Self-Hosted / Development)
 
-The MCP server is configured via the following environment variables:
+Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/) (or `pip install -e .`).
 
 | Variable | Description | Default Value |
 | :--- | :--- | :--- |
 | `COLBA_API_URL` | Base URL of the running Colba REST API | `http://localhost:9000` |
-| `COLBA_TOKEN` | Your personal API member token (`tk_live_...`) | *Required* |
-
-> [!TIP]
-> You can generate a member API token and a ready-to-use configuration file in the Colba Admin Panel under **Settings → MCP Agent Integration**.
-
----
-
-## 🖥️ Connecting to Clients
-
-### 1. Claude Desktop
-
-Edit your `claude_desktop_config.json`:
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-
-Add the following entry to `mcpServers`:
+| `COLBA_TOKEN` | Personal Colba MCP token (`tk_mcp_...`) | *Required for stdio* |
 
 ```json
 {
@@ -52,191 +93,32 @@ Add the following entry to `mcpServers`:
         "run",
         "--quiet",
         "--directory",
-        "PATH_TO_PROJECT_ROOT",
+        "/ABSOLUTE/PATH/TO/colba-mcp",
         "python",
         "-m",
         "colba_mcp"
       ],
       "env": {
-        "COLBA_API_URL": "http://localhost:9000",
-        "COLBA_TOKEN": "tk_live_your_token_here"
+        "COLBA_API_URL": "https://app.colba.pl",
+        "COLBA_TOKEN": "tk_mcp_your_token_here"
       }
     }
   }
 }
 ```
 
-> [!IMPORTANT]
-> Replace `PATH_TO_PROJECT_ROOT` with the absolute path to your cloned `colba` repository (e.g., `/Users/username/Projects/colba`).
-
 ---
 
-### 2. Cursor
+## 3. Available MCP Tools
 
-1. Go to **Settings > Features > MCP**.
-2. Click **+ Add New MCP Server**.
-3. Fill in the parameters:
-   - **Name**: `colba`
-   - **Type**: `command`
-   - **Command**:
-     ```bash
-     uv --directory PATH_TO_PROJECT_ROOT run --quiet python -m colba_mcp
-     ```
-4. Add environment variables:
-   - `COLBA_API_URL` = `http://localhost:9000`
-   - `COLBA_TOKEN` = `tk_live_your_token_here`
+The server exposes tools across these capability groups:
 
----
+- **Workflows & JSON Process Builder**: `get_pipeline_generation_rules`, `validate_pipeline_schema`, `create_pipeline`, `update_pipeline`, `archive_pipeline`, `list_pipelines`, `preview_pipeline_changes`, `set_pipeline_access`, `get_ksef_pipeline_guide`
+- **Blueprints & Super-Processes**: `list_blueprints`, `get_blueprint`, `instantiate_blueprint`, `get_compatible_super_process_templates`, `create_super_process`, `list_super_processes`, `get_super_process`
+- **Process Execution & Human-in-the-Loop Approvals**: `validate_process_input`, `start_process`, `list_processes`, `get_process_details`, `list_pending_requests`, `get_request_details`, `submit_decision`
+- **Cron Schedules**: `create_workflow_schedule`, `list_workflow_schedules`, `get_workflow_schedule`, `update_workflow_schedule`, `toggle_workflow_schedule`, `delete_workflow_schedule`, `trigger_workflow_schedule`, `get_workflow_schedule_runs`, `validate_schedule_cron`
+- **Public Form Embeds**: `get_pipeline_embed`, `enable_pipeline_embed`, `refresh_pipeline_embed`, `disable_pipeline_embed`
+- **Directory, Vendors & Custom Fields**: `get_organization_context`, `list_members`, `update_member`, `list_workgroups`, `create_workgroup`, `update_workgroup`, `delete_workgroup`, `list_job_titles`, `create_job_title`, `update_job_title`, `delete_job_title`, `list_vendors`, `create_vendor`, `update_vendor`, `delete_vendor`, `list_custom_fields`, `create_custom_field`, `update_custom_field`, `delete_custom_field`, `sync_directory`, `preview_directory_changes`
+- **MCP Approvals & Agent Runs**: `list_mcp_approvals`, `resolve_mcp_approval`, `get_pending_approvals`, `start_agent_run`, `get_agent_run`, `get_agent_run_events`, `transition_agent_run`, `record_agent_context`, `record_agent_draft`, `record_agent_mutation`, `record_agent_approval`, `record_agent_verification`, `verify_expected_route`, `get_update_log`
 
-## 🛠️ Available Tools
-
-The MCP server exposes the following tools to AI agents:
-
-### 1. `list_pipelines`
-*Retrieve available workflow templates and required input header schemas.*
-* **Example prompt**: *"What workflow pipelines can I start?"*
-
-### 2. `start_process`
-*Start a new workflow process instance for a template.*
-* **Parameters**:
-  - `template_id` (string, UUID): Template identifier.
-  - `payload` (object): Initial form data payload.
-* **Example prompt**: *"Start a 'Travel Expense' process with amount 1500 USD and purpose 'Conference'"*
-
-### 3. `list_processes`
-*List workflow process instances with status and pagination filters.*
-* **Parameters**:
-  - `status` (string, optional): Filter status (`active`, `completed`, `rejected`, `failed`).
-  - `pipeline_id` (string, optional): Filter by pipeline template UUID.
-  - `limit` (integer, optional, default: 50, max: 200).
-  - `offset` (integer, optional, default: 0).
-* **Example prompt**: *"Show my last 10 active processes"*
-
-### 4. `list_pending_requests`
-*Fetch approval requests waiting for action by the current user/agent.*
-* **Parameters**:
-  - `limit` (integer, optional, default: 50).
-  - `offset` (integer, optional, default: 0).
-* **Example prompt**: *"Are there any pending requests requiring my approval?"*
-
-### 5. `get_process_details`
-*Get detailed state and context variables of a process instance.*
-* **Parameters**:
-  - `process_id` (string, UUID).
-  - `verbose` (boolean, optional, default: `false`): If `true`, returns full pipeline structure (`pipeline_config`).
-* **Example prompt**: *"What is the status of process abc-123?"*
-
-### 6. `get_request_details`
-*Retrieve complete approval request payload and valid available actions.*
-* **Parameters**:
-  - `request_id` (string, UUID).
-* **Example prompt**: *"Show details for request xyz-456"*
-
-### 7. `submit_decision`
-*Submit an approval decision for a pending request.*
-* **Parameters**:
-  - `request_id` (string, UUID).
-  - `status` (string): Selected action identifier (must match an ID from `available_actions`).
-  - `comment` (string, optional).
-* **Example prompt**: *"Approve request xyz-456 with comment 'Budget approved'"*
-
-### 8. `get_pipeline_generation_rules`
-*Retrieve the official specification and validation rules for generating pipeline JSONs.*
-* **Example prompt**: *"Get the rules for creating a pipeline JSON"*
-
-### 9. `create_pipeline`
-*Create a new workflow pipeline template in Colba.*
-* **Parameters**:
-  - `name` (string): Template title (e.g., *"Procurement Invoice Approval"*).
-  - `pipeline_config` (object): Valid pipeline JSON configuration matching `docs://skills/workflow_json_creation`.
-  - `description` (string, optional): Human-readable summary.
-* **Example prompt**: *"Create a new travel request pipeline template with manager approval and budget verification nodes"*
-
-### Public pipeline form widgets
-
-Agents can manage a public `form_start` widget with `get_pipeline_embed`,
-`enable_pipeline_embed`, `refresh_pipeline_embed`, and
-`disable_pipeline_embed`. `get_pipeline_embed` returns the ready-to-paste
-`script_tag`; the generated script contains no credentials.
-
-### 10. `list_custom_fields`
-*Retrieve all registered global custom fields in the organization.*
-* **Example prompt**: *"Show all custom fields configured in the system"*
-
-### 11. `list_members`
-*List all active members (users/employees) in the organization.*
-* **Parameters**:
-  - `query` (string, optional): Search string to filter members by name.
-* **Example prompt**: *"Show all members or search for 'Alice'"*
-
-### 12. `list_workgroups`
-*List the organizational hierarchy (departments and locations).*
-* **Example prompt**: *"Show the departments tree"*
-
-### 13. `list_vendors`
-*List all registered vendors/counterparties in the organization.*
-* **Example prompt**: *"Show all vendors"*
-
-### 14. `update_pipeline`
-*Update an existing workflow pipeline template.*
-* **Parameters**:
-  - `template_id` (string, UUID): Template identifier.
-  - `pipeline_config` (object, optional): Updated JSON configuration.
-  - `name` (string, optional): New template name.
-  - `description` (string, optional): New description.
-* **Example prompt**: *"Rename pipeline template 'abc' to 'xyz'"*
-
-### 15. `update_custom_field`
-*Update an existing custom field or global field registration.*
-* **Parameters**:
-  - `field_id` (string, UUID): Custom field identifier.
-  - `label` (string, optional): New display label.
-  - `options` (object/array, optional): New choices or source.
-  - `is_active` (boolean, optional): Active status.
-* **Example prompt**: *"Mark custom field 'tax_rate' as inactive"*
-
-### 16. `get_update_log`
-*Retrieve the update log and changelog of the Colba MCP server.*
-* **Example prompt**: *"Show recent MCP server updates and changelog"*
-
-### 17. `list_blueprints`
-*List all available workflow pipeline blueprints that can be instantiated.*
-* **Parameters**:
-  - `category` (string, optional): Filter by category.
-  - `query` (string, optional): Search query to filter by name.
-* **Example prompt**: *"Show all HR blueprints"*
-
-### 18. `get_blueprint`
-*Retrieve the full configuration of a specific pipeline blueprint.*
-* **Parameters**:
-  - `blueprint_id` (string, UUID): Blueprint identifier.
-* **Example prompt**: *"Get details for blueprint 'xyz'"*
-
-### 19. `instantiate_blueprint`
-*Create a new pipeline template in the current organization based on a blueprint.*
-* **Parameters**:
-  - `blueprint_id` (string, UUID): Blueprint identifier.
-* **Example prompt**: *"Create template from blueprint 'abc'"*
-
----
-
-## 📚 Resources
-
-### `docs://skills/workflow_json_creation`
-The official specification and validation rules for creating pipeline JSON structures in Colba.
-Includes node type hierarchies (prioritizing `action` with `action_type: "integration"`), `output_enum` validation, `escalations` policies, `condition` dotted-path syntax, form field types (`type: "array"` for line items), and validation checklists.
-
-An external agent can fetch this resource via `read_resource` before generating a new pipeline JSON.
-
-### `docs://mcp/update_log`
-The official update log and changelog of the Colba MCP server, reflecting all newly added tools, features, and notifications about client restarts.
-
----
-
-## 💬 Prompts
-
-### `generate_pipeline_json`
-System prompt template that automates instruction setup for an LLM agent.
-* **Arguments**:
-  - `user_requirements`: Textual description of desired business process requirements.
-* **Output**: Loads the full specification `docs://skills/workflow_json_creation` and formats a strict generation prompt for the LLM.
+See [`colba_mcp/README.md`](colba_mcp/README.md) and [`colba_mcp/docs/update_log.md`](colba_mcp/docs/update_log.md) for detailed client setup and changelog notes.

@@ -20,8 +20,9 @@ logger = logging.getLogger("colba-mcp")
 # Built-in statuses always accepted by the backend's DecisionService
 _BUILTIN_DECISION_STATUSES = {"approved", "rejected"}
 
-# limit/offset guards: prevent absurdly large requests from the LLM
-_MAX_LIMIT = 200
+# limit/offset guards: prevent invalid or absurdly large requests from the LLM
+_MAX_LIMIT = 100
+_MAX_OFFSET = 100_000
 _MAX_JOB_TITLE_LENGTH = 100
 _PROCESS_ACCESS_TYPES = {"all_members", "department", "job_title", "individual"}
 _CLIENT_CACHE_TTL_SECONDS = 300.0
@@ -235,10 +236,12 @@ async def list_processes(
     List all processes visible to the member (filtered by backend per role).
     status: Filter by status: 'active', 'completed', 'rejected', 'failed'.
     pipeline_id: Filter by pipeline template UUID (use the 'id' field from list_pipelines).
-    limit: Max results to return (default: 50, max: 200).
+    limit: Max results to return (default: 50, max: 100).
     offset: Pagination offset (default: 0).
     NOTE: Pagination is server-side; the list may be incomplete if total > limit.
     """
+    if limit < 1:
+        return {"error": "invalid_input", "message": "limit must be at least 1."}
     if limit > _MAX_LIMIT:
         return {
             "error": "invalid_input",
@@ -246,6 +249,8 @@ async def list_processes(
         }
     if offset < 0:
         return {"error": "invalid_input", "message": "offset cannot be negative."}
+    if offset > _MAX_OFFSET:
+        return {"error": "invalid_input", "message": f"offset cannot exceed {_MAX_OFFSET}."}
 
     async def _call(client: ColbaClient):
         return await client.list_processes(
@@ -259,10 +264,12 @@ async def list_pending_requests(limit: int = 50, offset: int = 0, ctx: Context =
     """
     List pending approval requests waiting for this member's decision.
     Includes the available_actions list for each request so you know valid statuses.
-    limit: Max results to return (default: 50, max: 200).
+    limit: Max results to return (default: 50, max: 100).
     offset: Pagination offset (default: 0).
     NOTE: Pagination is server-side; the list may be incomplete if total > limit.
     """
+    if limit < 1:
+        return {"error": "invalid_input", "message": "limit must be at least 1."}
     if limit > _MAX_LIMIT:
         return {
             "error": "invalid_input",
@@ -270,6 +277,8 @@ async def list_pending_requests(limit: int = 50, offset: int = 0, ctx: Context =
         }
     if offset < 0:
         return {"error": "invalid_input", "message": "offset cannot be negative."}
+    if offset > _MAX_OFFSET:
+        return {"error": "invalid_input", "message": f"offset cannot exceed {_MAX_OFFSET}."}
 
     async def _call(client: ColbaClient):
         return await client.list_pending_requests(limit=limit, offset=offset)
@@ -597,7 +606,9 @@ async def validate_pipeline_schema(pipeline_config: dict) -> Any:
     """
     Dry-run validation for a workflow pipeline JSON structure.
     Checks required root fields (start_node_id, nodes array), node uniqueness,
-    valid transitions target existence, non-terminal node transition coverage, and node type sanity.
+    valid transition targets, non-terminal node coverage, and supported node types.
+    For process_aggregate nodes, also validates the shared node configuration
+    contract and requires default, empty, and invalid_data transitions.
     Returns: Dict with is_valid (bool), errors (list of strings), and node_count (int).
     """
     errors = []
@@ -636,7 +647,7 @@ async def validate_pipeline_schema(pipeline_config: dict) -> Any:
     valid_node_types = {
         "collect_input", "form_start", "approval_request", "task", "condition", "conditional",
         "action", "outbound_webhook", "outbound_integration", "llm_request",
-        "load_test", "create_vendor", "create_po", "create_invoice",
+        "load_test", "process_aggregate", "notification", "create_vendor", "create_po", "create_invoice",
         "wait_for_callback", "end"
     }
 
@@ -650,6 +661,47 @@ async def validate_pipeline_schema(pipeline_config: dict) -> Any:
 
         if ntype == "form_start" and nid != start_node_id:
             errors.append(f"Node '{nid}' of type 'form_start' must be the pipeline start node '{start_node_id}'")
+
+        if ntype == "process_aggregate":
+            transitions = node.get("transitions")
+            if not isinstance(transitions, dict):
+                transitions = {}
+            for required_key in ("default", "empty", "invalid_data"):
+                if required_key not in transitions:
+                    errors.append(
+                        f"Process aggregate node '{nid}' requires a '{required_key}' transition"
+                    )
+            from src.workflow.domain.process_aggregate_config import validate_process_aggregate_config
+
+            for message in validate_process_aggregate_config(node.get("config")):
+                errors.append(f"Process aggregate node '{nid}' config: {message}")
+
+        config = node.get("config") or {}
+        if ntype == "action" and isinstance(config, dict) and config.get("action_type") == "integration" and config.get("provider") == "colba" and config.get("action") == "generate_report":
+            from src.workflow.domain.report_action_config import validate_report_action_config
+            try:
+                validate_report_action_config(config)
+            except ValueError as exc:
+                errors.append(f"Report node '{nid}' config: {exc}")
+        if ntype == "action" and isinstance(config, dict) and config.get("action_type") == "integration" and config.get("provider") == "colba" and config.get("action") == "send_email":
+            from src.workflow.domain.email_attachment_config import validate_email_attachment_fields
+            try:
+                validate_email_attachment_fields(config.get("attachment_fields", []))
+            except ValueError as exc:
+                errors.append(f"Email node '{nid}' config: {exc}")
+            recipient_mode = config.get("recipient_mode", "static")
+            if recipient_mode not in {"static", "field"}:
+                errors.append(f"Email node '{nid}' config: recipient_mode must be 'static' or 'field'")
+            elif recipient_mode == "static" and not config.get("recipient_email"):
+                errors.append(f"Email node '{nid}' config: requires 'recipient_email' for a static recipient")
+            elif recipient_mode == "field" and not (config.get("recipient_field") or config.get("recipient_path")):
+                errors.append(f"Email node '{nid}' config: requires 'recipient_field' for a field recipient")
+            if not config.get("subject"):
+                errors.append(f"Email node '{nid}' config: requires 'subject'")
+            if not (config.get("message") or config.get("body") or config.get("email_fields") or config.get("transmitted_fields")):
+                errors.append(f"Email node '{nid}' config: requires 'message' or 'email_fields'")
+        if ntype == "action" and isinstance(config, dict) and config.get("provider") == "colba" and config.get("action") in {"generate_report", "send_email"} and config.get("action_type") != "integration":
+            errors.append(f"Action node '{nid}' with provider='colba' and action='{config.get('action')}' requires action_type='integration'")
 
         if ntype == "end":
             has_end_node = True
@@ -672,6 +724,20 @@ async def validate_pipeline_schema(pipeline_config: dict) -> Any:
     from src.workflow.application.input_validation_service import input_validation_service
     field_definitions = input_validation_service.extract_fields(pipeline_config)
     errors.extend(issue.message for issue in input_validation_service.validate_rule_definitions(field_definitions))
+
+    try:
+        from copy import deepcopy
+        from src.workflow.domain.graph import PipelineGraph
+
+        graph = PipelineGraph.model_validate(deepcopy(pipeline_config))
+        errors.extend(
+            issue["message"]
+            for issue in graph.validate_integrity()
+            if issue.get("code") == "PROCESS_AGGREGATE_LOOPBACK"
+        )
+    except Exception:
+        # Structural issues are reported by the schema checks above.
+        pass
 
     return {
         "is_valid": len(errors) == 0,
@@ -1121,15 +1187,21 @@ def get_mcp_update_log_resource() -> str:
 
 
 @mcp.tool()
-async def list_blueprints(category: Optional[str] = None, query: Optional[str] = None, ctx: Context = None) -> Any:
+async def list_blueprints(
+    category: Optional[str] = None,
+    query: Optional[str] = None,
+    include_config: bool = False,
+    ctx: Context = None,
+) -> Any:
     """
     List all available workflow pipeline blueprints that can be instantiated.
-    category: Optional category filter (e.g. 'finance', 'hr', 'it').
+    category: Optional primary direction filter (e.g. 'finance', 'people', 'legal', 'operations', 'commercial').
     query: Optional search query.
-    Returns: A list of blueprints with their details and base configurations.
+    include_config: Include full workflow graph definitions; disabled by default for a compact catalog response.
+    Returns: Blueprint summaries; use get_blueprint for one complete configuration.
     """
     async def _call(client: ColbaClient):
-        return await client.list_blueprints(category, query)
+        return await client.list_blueprints(category, query, include_config)
     return await handle_mcp_call(_call, ctx=ctx)
 
 
@@ -1818,6 +1890,32 @@ async def record_agent_approval(
 
 
 @mcp.tool()
+async def record_agent_verification(
+    run_id: str,
+    report: dict,
+    ctx: Context = None,
+) -> Any:
+    """Persist verification and finish the run as completed, partial, or failed.
+
+    report MUST contain a top-level boolean success or is_valid (for example,
+    {"success": true, "summary": "Post-apply checks passed"}). Both, if supplied,
+    must agree. A status string or nested check result does not replace it.
+    For partial completion use {"success": false, "partial": true}; for failure
+    use {"success": false}. Extra report details are preserved.
+    First use transition_agent_run to follow the documented lifecycle into
+    verifying/verify or report; recording context/drafts/mutations/approvals
+    does not advance state. Invalid reports return 422; illegal state
+    transitions return 409. Never bypass missing lifecycle steps.
+    """
+    validate_uuid(run_id, "run_id")
+
+    async def _call(client: ColbaClient):
+        return await client.update_agent_run(run_id, "verification", {"report": report})
+
+    return await handle_mcp_call(_call, ctx=ctx)
+
+
+@mcp.tool()
 async def list_workflow_schedules(
     template_id: Optional[str] = None,
     is_active: Optional[bool] = None,
@@ -1875,6 +1973,7 @@ async def create_workflow_schedule(
     payload: Optional[dict] = None,
     concurrency_policy: str = "allow",
     description: Optional[str] = None,
+    working_days_only: bool = False,
     is_active: bool = True,
     ctx: Context = None,
 ) -> Any:
@@ -1887,6 +1986,7 @@ async def create_workflow_schedule(
     payload: Optional initial input dictionary for the process launch.
     concurrency_policy: 'allow' (run on schedule regardless) or 'skip_if_running' (skip if previous run active).
     description: Optional description of this scheduled execution.
+    working_days_only: Whether to run only on the organization's configured working weekdays.
     is_active: Whether to enable the schedule immediately (default: True).
     """
     try:
@@ -1914,6 +2014,7 @@ async def create_workflow_schedule(
             payload=payload,
             concurrency_policy=concurrency_policy,
             description=description,
+            working_days_only=working_days_only,
             is_active=is_active,
         )
     return await handle_mcp_call(_call, ctx=ctx)
@@ -1928,6 +2029,7 @@ async def update_workflow_schedule(
     timezone: Optional[str] = None,
     payload: Optional[dict] = None,
     concurrency_policy: Optional[str] = None,
+    working_days_only: Optional[bool] = None,
     is_active: Optional[bool] = None,
     ctx: Context = None,
 ) -> Any:
@@ -1952,6 +2054,7 @@ async def update_workflow_schedule(
             timezone=timezone,
             payload=payload,
             concurrency_policy=concurrency_policy,
+            working_days_only=working_days_only,
             is_active=is_active,
         )
     return await handle_mcp_call(_call, ctx=ctx)
@@ -2044,6 +2147,7 @@ async def validate_schedule_cron(
     cron_expression: str,
     timezone: str = "UTC",
     count: int = 5,
+    working_days_only: bool = False,
     ctx: Context = None,
 ) -> Any:
     """
@@ -2051,13 +2155,19 @@ async def validate_schedule_cron(
     cron_expression: Standard 5-field cron expression or macro.
     timezone: IANA timezone name (default: 'UTC').
     count: Number of upcoming runs to calculate (default: 5).
+    working_days_only: Whether to preview only the organization's configured working weekdays.
     """
     cron_expression = cron_expression.strip()
     if not cron_expression:
         return {"error": "invalid_input", "message": "cron_expression cannot be empty."}
 
     async def _call(client: ColbaClient):
-        return await client.validate_schedule_cron(cron_expression, timezone=timezone, count=count)
+        return await client.validate_schedule_cron(
+            cron_expression,
+            timezone=timezone,
+            count=count,
+            working_days_only=working_days_only,
+        )
     return await handle_mcp_call(_call, ctx=ctx)
 
 

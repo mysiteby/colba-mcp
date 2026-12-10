@@ -17,7 +17,7 @@ async def test_create_pipeline_mcp_tool():
     mock_client = MagicMock()
     mock_client.create_pipeline = AsyncMock(return_value=mock_created_template)
 
-    async def mock_handle_mcp_call(coro):
+    async def mock_handle_mcp_call(coro, ctx=None):
         return await coro(mock_client)
 
     pipeline_config = {
@@ -42,7 +42,9 @@ async def test_create_pipeline_mcp_tool():
         mock_client.create_pipeline.assert_called_once_with(
             name="Test Vendor Pipeline",
             pipeline_config=pipeline_config,
-            description="Test description"
+            description="Test description",
+            is_draft=None,
+            is_active=None,
         )
 
 

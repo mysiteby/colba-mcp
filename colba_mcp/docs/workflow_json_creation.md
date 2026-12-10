@@ -9,6 +9,15 @@ Use it when you need to:
 - wire `global_fields`, formulas, and launch validation correctly,
 - make sure the JSON matches what the engine, UI, and launch endpoints expect.
 
+The `notification` node is supported. It sends an authored message to one or more
+organization recipients through their normal enabled and connected channels. Do not
+add a channel selector to its configuration.
+
+The `process_aggregate` node is supported by the workflow runtime, graph validator,
+MCP pipeline validator, editor, and authorized preview. It reads reports only from
+completed processes in the same organization. It requires the database migration
+`20260926_proc_agg_snap` before execution.
+
 ## What A Valid Pipeline Looks Like
 
 At minimum, a pipeline config usually contains:
@@ -52,6 +61,78 @@ Example:
   ]
 }
 ```
+
+## Aggregating Completed Processes
+
+This example filters completed installer reports to a caller supplied half-open
+date period, groups by installer, sums hours, and writes the rows into the current
+process payload. `work_date`, `installer_id`, and `hours` must match the source
+template's actual field names and types. The caller must provide ISO dates in
+`initial_payload.period_start` and `initial_payload.period_end`.
+
+```json
+{
+  "start_node_id": "10000000-0000-4000-8000-000000000001",
+  "nodes": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "name": "Calculate installer hours",
+      "type": "process_aggregate",
+      "config": {
+        "schema_version": 1,
+        "source": {
+          "kind": "process_query",
+          "template_id": "11111111-2222-4333-8444-555555555555",
+          "scope": "organization",
+          "filter": {
+            "all": [
+              { "field": "process.status", "op": "eq", "value": { "literal": "completed" } },
+              { "field": "fields.work_date", "op": "gte", "value": { "context_path": "initial_payload.period_start" }, "required": true },
+              { "field": "fields.work_date", "op": "lt", "value": { "context_path": "initial_payload.period_end" }, "required": true }
+            ]
+          }
+        },
+        "rows": { "mode": "process" },
+        "select": {
+          "installer_id": { "path": "fields.installer_id", "type": "id" },
+          "hours": { "path": "fields.hours", "type": "decimal", "min": 0, "max": 24 }
+        },
+        "row_filter": null,
+        "group_by": ["installer_id"],
+        "metrics": {
+          "total_hours": { "op": "sum", "column": "hours" },
+          "report_count": { "op": "count_distinct", "column": "source_process_id" }
+        },
+        "sort": [{ "column": "installer_id", "direction": "asc" }],
+        "outputs": { "rows": "initial_payload.monthly_installer_totals" }
+      },
+      "transitions": {
+        "default": { "target": "10000000-0000-4000-8000-000000000002" },
+        "empty": { "target": "10000000-0000-4000-8000-000000000003" },
+        "invalid_data": { "target": "10000000-0000-4000-8000-000000000004" }
+      }
+    },
+    { "id": "10000000-0000-4000-8000-000000000002", "name": "Totals ready", "type": "end" },
+    { "id": "10000000-0000-4000-8000-000000000003", "name": "No reports", "type": "end" },
+    { "id": "10000000-0000-4000-8000-000000000004", "name": "Review invalid report data", "type": "end" }
+  ]
+}
+```
+
+The editor fixes technical status to `completed`; there is no setting to include
+running, waiting, rejected, failed, or cancelled processes. `process_ids` can be
+used instead of `process_query` by setting `ids_context_path`, for example
+`initial_payload.report_ids`; every selected ID must exist in this organization,
+belong to the selected template, and be completed. An ID for an incomplete
+process fails with `source_process_not_completed`; malformed, missing, or
+inaccessible IDs fail validation or source lookup. Every failure rejects the
+full ID list instead of returning a partial total.
+
+V1 limits a query to 5,000 completed candidate processes before applying filters
+that read process context. A month filter can therefore exceed the limit when the
+template has more than 5,000 completed processes overall. Input context is capped
+at 16 MiB and the saved snapshot at 10 MiB; the node fails with `limit_exceeded`
+instead of returning a partial total.
 
 ## Core JSON Contract
 
@@ -156,6 +237,30 @@ Rules:
 - keep action keys aligned with node button/action IDs,
 - use `loopback: true` when the next node should be re-entered as a fresh revision path.
 
+### Agent safety rule: no implicit execution cycles
+
+Pipeline agents **must not create or update a graph containing a cycle made
+only of ordinary transitions**. A legacy string transition and an object
+transition with `loopback: false` are both ordinary transitions. Such a cycle
+can keep `process.status == "running"` forever when every node in the cycle
+returns `completed`, exhausting the worker and database connections.
+
+For a revision or send-back flow, use an explicit loopback transition:
+
+```json
+{
+  "revision_required": {
+    "target": "input_node_id",
+    "loopback": true
+  }
+}
+```
+
+The loopback target must be the same node or a reachable graph ancestor. Do
+not model revision paths as `approval -> input -> approval` using plain string
+targets. Agent create/update requests containing an unbounded ordinary cycle
+are rejected with `UNBOUNDED_EXECUTION_CYCLE`; fix the graph and retry.
+
 ## Supported Node Types
 
 The codebase currently supports these practical node families:
@@ -165,6 +270,7 @@ The codebase currently supports these practical node families:
 - `approval_request`
 - `task`
 - `notification` (non-blocking message to selected recipients)
+- `process_aggregate` (query and aggregate completed processes)
 - `condition`
 - `conditional`
 - `action` (including generic integration actions like `create_document`)
@@ -183,7 +289,116 @@ The codebase currently supports these practical node families:
 
 The editor may display some of these under simpler visual buckets, but the JSON should keep the actual `type` used by the engine.
 
+The legacy editor labels `webhook_start`, `api_start`, and `api_trigger` do not
+have registered workflow runtime handlers. Do not generate them as executable
+start nodes. Start an actual supported node through the authenticated
+`POST /api/v1/workflow/start/{template_id}` endpoint with a raw JSON object,
+`Authorization: Bearer` and a unique `Idempotency-Key`. This starts the existing
+pipeline; it does not require a special API-start node. Input fields come from
+the actual launch form or supported root header schema, not arbitrary fields
+stored on a legacy API-start label. Generated snippets are illustrative:
+replace example directory IDs/files and satisfy the pipeline's business rules.
+
 ## Node-by-Node Guide
+
+### `process_aggregate`
+
+Use this node to query, unwind, group, and calculate aggregate metrics across multiple **completed** processes of a specified workflow template within the current organization. Common use cases include monthly installer hour rollups, departmental ticket totals, or project expense aggregation.
+
+#### Core Rules & Constraints
+
+1. **Strictly Completed Processes**:
+   - The query and validation strictly require `process.status = "completed"`.
+   - Any attempt to query running, cancelled, or failed processes is rejected at schema validation and runtime.
+2. **Administrator Privilege Required**:
+   - The process initiator MUST be an active human member with `admin` or `superadmin` role in the organization.
+   - If executed anonymously or without organization admin rights, execution fails with `source_access_denied`.
+3. **Mandatory Three Transitions**:
+   - `default`: Target node when aggregation succeeds and returns 1 or more grouped rows.
+   - `empty`: Target node when 0 processes or rows match the query filters (mapped output array is set to `[]`).
+   - `invalid_data`: Target node when source rows contain invalid data types, missing required values, or numeric bounds violations (mapped output array is set to `[]`, diagnostics provided in result).
+   - `PipelineGraph.validate_integrity()` requires ALL THREE transitions (`default`, `empty`, `invalid_data`). Omitting any results in `MISSING_PROCESS_AGGREGATE_TRANSITION`.
+4. **Source Modes**:
+   - `source.kind: "process_query"`: Evaluates all completed processes for `source.template_id` matching `source.filter`.
+   - `source.kind: "process_ids"`: Reads an explicit list of process UUIDs from context path specified in `source.ids_context_path` (e.g. `initial_payload.report_ids`). Every process ID must exist, belong to `template_id`, and be `completed`. An incomplete process fails with `source_process_not_completed`; malformed, missing, or inaccessible IDs fail validation or source lookup. No failure returns a partial calculation.
+5. **Row Expansion**:
+   - `rows.mode: "process"`: One row per process (scalar process fields).
+   - `rows.mode: "array_items"`: Explodes an array field specified in `rows.path` (e.g. `"fields.work_items"`).
+     - `rows.empty_array`: `"error"` (default, raises invalid_data if empty) or `"skip"` (skips the process).
+     - **Important constraint**: When `mode: "array_items"`, `sum` and `avg` metrics MUST refer to columns originating from `item.` (e.g. `item.hours`). Aggregating a repeated parent field across unwound rows is prohibited to prevent multiplicative errors.
+6. **Field Selection (`select`)**:
+   - Up to 20 columns. Names must match `^[A-Za-z][A-Za-z0-9_]{0,63}$`.
+   - Supported types: `"id"`, `"string"`, `"boolean"`, `"integer"`, `"decimal"`, `"date"`, `"datetime"`.
+   - Optional numeric bounds: `"min"` and `"max"` (e.g. `"min": 0, "max": 24`).
+7. **Metrics (`metrics`)**:
+   - Up to 10 metrics. Supported operations:
+     - `"count_rows"`: Counts matching rows in each group. **Must NOT have a `column` property**.
+     - `"count_distinct"`: Counts distinct values. `column` can be any selected column OR `"source_process_id"`.
+     - `"sum"` and `"avg"`: Numeric columns only (`decimal` or `integer`). Calculations use exact Decimal arithmetic (scale 6 for `avg`).
+     - `"min"` and `"max"`: Numeric or date/datetime columns.
+8. **Group By & Sort**:
+   - `group_by`: Array of up to 3 selected column names. Use `[]` for a single overall total group.
+   - `sort`: Array of up to 10 sort rules: `{"column": "<name>", "direction": "asc" | "desc"}`.
+9. **Outputs & Read-Only Protection**:
+   - Maps output results to paths under `initial_payload`:
+     - `"rows": "initial_payload.<array_name>"`
+     - `"summary.group_count": "initial_payload.<count_name>"`
+   - Output paths MUST start with `initial_payload.` and MUST NOT overlap or overwrite inputs used by the aggregation node.
+   - All mapped target paths are automatically marked **read-only** in process metadata (`process_aggregate_read_only_paths`). Downstream human forms (`collect_input`), tasks (`task`), generic actions (`action`), and LLM outputs (`llm_request`) are strictly blocked from overwriting these calculated values.
+10. **Idempotency & Snapshots**:
+    - Generates an immutable snapshot in `process_aggregation_snapshot`.
+    - Retrying the node with the same inputs reuses the snapshot. If inputs changed, it fails rather than silently recomputing with stale references.
+
+#### Node Configuration Fragment
+
+This is the aggregate node portion of a pipeline. Its transition targets must
+refer to nodes present in the complete pipeline graph.
+
+```json
+{
+  "id": "aggregate_monthly_hours",
+  "name": "Suma godzin montażystów",
+  "type": "process_aggregate",
+  "config": {
+    "schema_version": 1,
+    "source": {
+      "kind": "process_query",
+      "template_id": "11111111-2222-4333-8444-555555555555",
+      "scope": "organization",
+      "filter": {
+        "all": [
+          { "field": "process.status", "op": "eq", "value": { "literal": "completed" } },
+          { "field": "process.terminal_outcome", "op": "eq", "value": { "literal": "approved" }, "required": true },
+          { "field": "fields.work_date", "op": "gte", "value": { "context_path": "initial_payload.period_start" }, "required": true },
+          { "field": "fields.work_date", "op": "lt", "value": { "context_path": "initial_payload.period_end" }, "required": true }
+        ]
+      }
+    },
+    "rows": { "mode": "process" },
+    "select": {
+      "installer_id": { "path": "fields.installer_id", "type": "id", "required": true },
+      "hours": { "path": "fields.hours", "type": "decimal", "required": true, "min": 0, "max": 24 }
+    },
+    "row_filter": null,
+    "group_by": ["installer_id"],
+    "metrics": {
+      "total_hours": { "op": "sum", "column": "hours" },
+      "report_count": { "op": "count_distinct", "column": "source_process_id" }
+    },
+    "sort": [{ "column": "installer_id", "direction": "asc" }],
+    "outputs": {
+      "rows": "initial_payload.monthly_installer_totals",
+      "summary.group_count": "initial_payload.active_installer_count"
+    }
+  },
+  "transitions": {
+    "default": "review_and_approve",
+    "empty": "notify_no_reports",
+    "invalid_data": "task_fix_source_data"
+  }
+}
+```
+
 
 ### `notification`
 
@@ -195,6 +410,31 @@ The message supports `plain` or restricted `markdown`; the node name is the emai
 subject and message heading. Delivery channels come from each recipient's settings.
 An optional `link_button` accepts a label and HTTPS URL; `telegram_open_as` can be
 `web_app` for a Telegram Mini App link.
+
+#### Telegram button URL rules
+
+- Set `link_button.url` to a complete, absolute production URL beginning with
+  `https://`. Do not use a relative path, localhost, a private IP address, a
+  placeholder, embedded username/password, or whitespace/control characters.
+- Use the real public app host and route. For example, if the production Mini App
+  is served at this address, use `https://app.colba.pl/telegram-app` exactly; do
+  not substitute a guessed host or a development URL.
+- Use `telegram_open_as: "url"` for a normal link. Use
+  `telegram_open_as: "web_app"` only when the URL opens the Telegram Mini App.
+  Telegram Web App buttons work in private chats between a user and the bot;
+  this notification node sends to the user's linked private chat.
+- A bot deep link such as
+  `https://t.me/colbapl_bot?start=karta_pracy` must use
+  `telegram_open_as: "url"` (or omit the option, which defaults to `url`).
+  Do not mark a `t.me` bot link as `web_app`: a Web App button must point directly
+  to the hosted Mini App page, for example `https://app.colba.pl/telegram-app`.
+- A malformed or Telegram-rejected button URL can make Telegram reject the
+  complete `sendMessage` request, so the recipient may get no message body.
+  Check the exact configured URL if delivery fails with
+  `BUTTON_URL_INVALID`; do not treat successful queueing as successful delivery.
+
+See Telegram's [Bot API button reference](https://core.telegram.org/bots/api#inlinekeyboardbutton)
+and [Mini Apps guide](https://core.telegram.org/bots/webapps).
 
 ```json
 {
@@ -218,6 +458,70 @@ An optional `link_button` accepts a label and HTTPS URL; `telegram_open_as` can 
 Do not configure `channels`, form fields, or decision actions on this node. Its
 `default` transition is required. The first version treats message content and
 link URLs literally and does not interpolate workflow context variables.
+
+### Human step selection and revision work
+
+**Mandatory generation rule for LLM and MCP agents:** use a `task` for human
+work on existing process data: corrections, rework, revision, or a return from
+approval. Do not create a second `collect_input` or `form_start` intake form
+for this work, even if its label says "Correction task". The node's actual
+`type` must be `task` so it creates an assigned, actionable task.
+
+- Use `collect_input` for genuinely collecting new input, including an internal
+  launch form or a separate data collection stage. Use `form_start` only for
+  public launch. Keep the original launch schema and input validation intact.
+- Give the revision task an explicit `config.assignment_target` resolved from
+  organization context. Do not invent a member or assume that a bot initiator
+  can perform human corrections. Put correction instructions in
+  `config.description`.
+- Put only the values the assignee is intended to correct in `config.fields`,
+  retaining their names, types, bindings, required status, and constraints.
+  Use `config.display_fields` for read-only context and preserve values outside
+  the task's editable fields. Do not duplicate the complete intake schema,
+  especially optional boolean/date fields and technical identifiers, merely to
+  resubmit data that is already present.
+- Define an explicit completion action and a transition with the same key to
+  the intended next stage. In an approval/rework flow, use an action such as
+  `resubmitted` ("Corrections completed") returning to human approval. Use `loopback: true`
+  on the return to an already executed approval to invalidate its prior
+  decision. Do not create a cycle of ordinary transitions, reuse an old
+  approval, or send corrected data directly to publication or other effects
+  that require approval.
+- A task is a work assignment, not a validation workaround. Do not change a
+  boolean/date into a string or relax validation to make blank values pass.
+  Optional fields must follow the submission contract; do not populate every
+  optional typed field with `""`.
+
+Example revision task (all referenced nodes must exist in the full graph):
+
+```json
+{
+  "id": "revise_material",
+  "name": "Make corrections",
+  "type": "task",
+  "config": {
+    "assignment_target": {"type": "role", "id": "content_editor"},
+    "description": "Address the review comments and submit the corrected text for another approval.",
+    "display_fields": ["title", "content", "revision_note"],
+    "fields": [
+      {"name": "content", "type": "string", "label": "Corrected text", "required": true},
+      {"name": "revision_note", "type": "string", "label": "What changed", "required": false}
+    ],
+    "actions": [{"id": "resubmitted", "label": "Corrections completed", "style": "success"}]
+  },
+  "transitions": {
+    "resubmitted": {"target": "content_approval", "loopback": true}
+  }
+}
+```
+
+The `content_editor` role above is illustrative; use a real job title or another
+supported assignment target from the organization. The approval's
+`revision_required` action leads to `revise_material`; only a fresh approved
+decision may continue to publication. When converting an existing correction
+node, preserve its `id`, `semantic_id`, and position and align its actions and
+transitions with the new task. Updating a template does not migrate the
+configuration snapshot of an already running process.
 
 ### `collect_input`
 
@@ -251,6 +555,19 @@ Common config fields:
 - `form_id`
 - `label`
 
+CollectInput recipients use the same target for notifications and submit-stage
+permission checks. Supported `recipient_type` values are `initiator` (default),
+`individual`, `role`, `department`, `workgroup`, `location`, `field`, and
+`all_members`. Types other than `initiator`/`all_members` require
+`recipient_member_id`: a member UUID/email, job title, group key/UUID, or a
+top-level process data field name for `field`. Use real organization resources;
+do not invent directory IDs. `all_members` is scoped to active members of the
+process organization, and submitting still requires process organization access.
+On revision, the previous submitter is the recipient subject to the same access
+checks. Legacy configs without `recipient_type` infer an individual from a UUID,
+a process field from other non-empty values, and the initiator from no value;
+new JSON should always state the type explicitly.
+
 ### `form_start`
 
 Use this node when the pipeline must be launched by a form embedded on an
@@ -261,6 +578,15 @@ The node owns the public form contract. Its `config` may contain `title`,
 `description`, `submit_label`, `success_message`, `fields`, and optional
 `required_fields`. Field definitions use the same names, types, options, and
 required flags as the launch validator.
+
+These presentation settings are consumed by the embedded start form; the
+`form_start` runtime handler accepts the launch payload and continues without
+creating a CollectInput recipient assignment. Empty/absent `title` falls back
+to the node name (then `Start a request`); `description` falls back to an empty
+string, `submit_label` to `Submit request`, and `success_message` to
+`Your request has been submitted.`. The editor shows these defaults as hints
+without writing them into saved JSON on open. Existing unknown configuration
+metadata remains intact.
 
 #### Public-form generation contract
 
@@ -426,6 +752,48 @@ Important behavior:
 - fields with `formula` are treated as computed and do not block launch,
 - fields with `analytics: true` can be copied into analytics payloads.
 
+### Terminal node (`end`)
+
+Use `"type": "end"` with `"transitions": {}`. The actual supported explicit
+`config.outcome_status` values are `completed`, `rejected`, and `failed`.
+Other process statuses such as `cancelled` are not End outcomes. Set an explicit
+status when the result must not depend on names or inherited context:
+
+```json
+{
+  "id": "650e8400-e29b-41d4-a716-446655440000",
+  "name": "Rejected by policy",
+  "type": "end",
+  "config": { "outcome_status": "rejected", "outcome_name": "Policy decision" },
+  "transitions": {}
+}
+```
+
+The engine resolves the first truthy value from `outcome_status`, legacy
+`status`, and context metadata `terminal_outcome_status`. Only exact lowercase
+`completed`/`rejected`/`failed` values select a status. Unsupported truthy
+values shadow aliases but fall back to the node-name rules: `reject`, `отклон`,
+`отказ` mean rejected; `fail`, `error`, `ошибк`, `сбой` mean failed. An End node
+otherwise completes successfully. Do not infer a rejected status from a Polish
+label or from `outcome_name`: the custom label does not decide the status.
+
+`outcome_name` is optional text. A falsey label falls back to the End node name,
+then inherited `terminal_outcome`, then the resolved status. The engine writes
+`terminal_outcome`, `terminal_outcome_status`, `terminal_node_id`, and
+`terminal_node_name` into context metadata and emits the corresponding terminal
+event. EndHandler itself provides no output payload; existing step data survives.
+Rejected reason metadata comes from the terminal step's submitted `reason`.
+The custom outcome label is not a semantic reason code.
+
+Both editor surfaces preserve existing JSON when opened and saved unchanged.
+An explicit status edit writes `outcome_status` and removes the legacy `status`
+alias; choosing Automatic removes both keys. Inherited terminal metadata can
+still determine Automatic. Clearing the outcome label removes `outcome_name`.
+Unsupported saved values remain visible with validation errors. Outgoing End
+transitions are also reported: the current engine follows a matching `default`
+edge even after EndHandler completes, so such a node is not terminal in practice.
+The editor does not delete those edges or rewrite runtime behavior automatically.
+
 ### `approval_request`
 
 Use this node for human approval.
@@ -535,13 +903,49 @@ Use this for a human action step that is not strictly an approval.
 Common config fields:
 - `assignment_target`
 - `actions`
-- `label`
+- `description` (instructions; legacy fallbacks: `task_description`, then `task.description`)
+- `fields` (task form fields)
+- `display_fields` (read-only process data to show)
+- `report_field`, `report_title`
+- `escalations`
+- `notify_assignee` (boolean, optional; defaults to `true`)
+
+`manager`, `manager_manager`, and legacy `grand_manager` accept an explicit member UUID or `of_member_id: "initiator"`. Both Task and Approval resolve this reference to the process initiator before the scoped directory lookup. The saved config is not mutated. Assignment types `initiator` and `ai_bot` are not supported task targets.
+
+`display_fields` omitted uses the runtime's automatic last-input selection; `[]` hides extra process fields, and `["*"]` shows all available fields. Explicit names may be nested paths or LLM display aliases from `output_fields[].name`; aliases resolve through the LLM output's source path. Task form fields are configured separately in `fields`.
+
+Both node editors use the same Task assignment, instructions, notification, report, action, display and escalation settings. Opening or saving an unchanged node does not rewrite legacy metadata. Explicit instruction edits write `description` and remove legacy instruction fallbacks so clearing instructions does not restore an old value. A partial node draft can be saved, while full pipeline validation requires a supported target and executable action IDs.
 
 Rules are similar to approval nodes:
 - `assignment_target` is required,
 - `actions` is **mandatory** (task nodes do not have default actions),
 - transitions should align with action IDs,
 - use it for operational work, follow-up, or manual completion steps.
+
+For a task that an operator should see immediately and complete when ready, set
+`notify_assignee` to `false`. The task is still assigned, appears in the assignee's
+task list, and can be completed normally. This suppresses the assignment notification,
+daily reminders, and escalation notifications addressed to the assignee for that task.
+It does not hide the task, delay its start, or close the process automatically.
+Use an explicit task action and transition to an `end` node for manual closure.
+This setting applies to `task` nodes only; omit it or use `true` for normal notifications.
+
+Example: after each monthly report is submitted, create a quiet reconciliation task.
+The operator can open late reports as they arrive and close each process separately:
+
+```json
+{
+  "id": "reconcile_report",
+  "name": "Reconcile and close report",
+  "type": "task",
+  "config": {
+    "assignment_target": {"type": "role", "id": "accountant"},
+    "notify_assignee": false,
+    "actions": [{"id": "closed", "label": "Reconciled and closed", "style": "success"}]
+  },
+  "transitions": {"closed": "end_closed"}
+}
+```
 
 Example:
 
@@ -574,6 +978,11 @@ Runtime note:
 ### Escalations
 
 Both `approval_request` and `task` nodes support `escalations` to handle delays when a human action is pending.
+
+For a quiet `task` (`notify_assignee: false`), do not add `notify` rules with
+`recipient: "assignee"`; those notifications are suppressed. Review other
+escalation recipients and `transition` rules separately, because they can still
+run and may change the process without an operator action.
 
 The `escalations` field is a list of objects in `config` evaluated sequentially by a background sweeper.
 
@@ -709,6 +1118,10 @@ Common config fields:
 - `on_error`: behavior on failure (`"fail"`, `"transition"`)
 - `error_transition_key`: transition key to follow when `on_error: "transition"` is triggered
 - `retry`: retry configuration, e.g., `{"max_attempts": 3, "backoff_seconds": 1.0}`
+  Null/omitted retry uses one attempt and 1 second backoff; null fields use these defaults.
+  `max_attempts` is parsed as an integer and clamped to at least 1. Backoff must
+  be finite and is clamped to 0–60 seconds. Invalid retry shape/numbers use
+  `on_error` before executing the action; cancellation is not retried.
 
 ---
 
@@ -768,6 +1181,91 @@ Example:
 
 ---
 
+
+#### `colba.create_document`: editor and mapping contract
+
+Use `type: "action"` with `action_type: "integration"`, `provider: "colba"`,
+`action: "create_document"`. The supported accounting types are `BILL`,
+`PURCHASE_ORDER`, `RFQ`, `PROPOSAL`, `QUOTE`, and `RECEIVABLE`. Missing or falsey
+`document_type` defaults to `PURCHASE_ORDER`. Runtime accepts case/whitespace,
+hyphenated purchase-order, PO, INVOICE, and RECEIPT aliases. INVOICE and RECEIPT
+both create a `RECEIVABLE`; Receipt is not a separate accounting enum.
+
+Both editor surfaces share one document component. Opening and saving preserves
+saved aliases, absent defaults, extra metadata, and malformed editable drafts.
+Explicit type changes write the selected uppercase type and preserve inputs,
+outputs, result_key and parent_key. Selecting another type does not silently
+rebuild mappings or invent a parent. Form document presets remain a separate
+contract; applying a form preset does not imply document execution support.
+
+`result_key` defaults to `document_id` and names an exact, flat key inside
+`context.step_results`; a dot in this key is literal. `parent_key` is optional
+and looks up another exact step_results key. Clearing either field in the
+editor removes its key. A parent reference is not automatically inserted.
+
+`inputs` maps document attributes to context paths, placeholders, or literal
+JSON values, including numbers, booleans, lists, and objects. The integration
+executor resolves these values before invoking the document handler, then
+restores the original initial_payload reference. The document handler also
+reapplies explicit initial_payload/step_results paths; a bare string matching
+a payload key can resolve there. Metadata inputs rely on the integration
+executor. The existing legacy `payload_mapping`
+is used only when inputs are empty, and remains preserved during edits.
+The shared Fill missing bindings action uses preceding form fields and root
+schema fields, ignores loopback/downstream sources, and keeps existing keys,
+including custom paths and false/zero/null values. Unmapped document attributes
+still come from the process payload. In particular, the handler prioritizes
+`currency` over `currency_code`; totals from non-empty line items are computed
+by the handler and take priority over submitted header totals.
+
+`outputs` maps context target paths to exact flat step_results keys, not
+response JSON paths. For example, with `result_key: "created_bill"`, use
+`outputs: {"metadata.bill_id": "created_bill"}`. The editor's Add output mapping
+uses the current result_key and chooses a fresh target without overwriting an
+existing mapping. It does not use a hard-coded document_id source for custom
+result keys. Input/output JSON editors preserve typed and unknown values and
+show validation errors for malformed drafts. The document attribute list is a
+binding aid, not a runtime requirement that every displayed field be present.
+
+Legacy typed nodes `create_po` and `create_invoice` call the document handler
+directly. They do not gain ActionExecutor's output mapping or metadata input
+resolution merely by displaying the same-looking configuration. Their separate
+editor/runtime alignment remains a planned migration; do not silently convert
+saved node types or assume output mappings execute for those direct nodes.
+
+### Structured API data preparation
+
+Existing `action_type: "mutate_context"` additionally supports `build`, `convert`,
+`parse_json`, `stringify_json`, `entries`, `map`, `filter`, `reduce`, `file_encode`, and
+`delete`. New targets must be `initial_payload.<path>` or `step_results.<path>`.
+Templates support typed `{"$ref":"initial_payload.field","default":null}`,
+`$literal`, `$concat`, `$compare`, `$all`, `$any`, `$get` (object/key lookup), and
+`{"$if": condition, "then": template, "else": template}` (lazy boolean branching). In `map` and `filter`, use
+`item`, `item.field` and `index`. Strings are literal; no secret interpolation or
+code execution is performed by new templates. Missing required sources fail.
+New operations are bounded and the entire node's mutations are atomic.
+`filter` predicates must return booleans. Operator reports should filter for
+failed checks and use form labels with short reasons; keep raw answers and
+confidence in `step_results` and select task `display_fields` explicitly.
+
+`file_encode` reads only files owned by the tenant/organization and referenced by
+this process. `format` is `base64`, `data_url`, `text` (UTF-8), or `images`
+(PNG/JPEG/WebP plus rendered PDF pages). Results are arrays of strings.
+Limits: 8 files, 8 MiB source/output bytes, 16 output images; PDF `max_pages`
+default 4 (1–16), image `max_dimension` default 2048 (64–4096). Oversized PDFs
+fail without silently omitting pages. Keep encoded files in `step_results`.
+
+`outbound_webhook.config.body_source` sends a prepared JSON object/array directly
+from a context path. It excludes non-empty `payload_mapping`, `payload_defaults`
+and `transmitted_fields`. GET is rejected in prepared-body mode. Configure a matching `failure_transition` for request
+or response failures. New `action` operations use the existing `on_error:
+"transition"` plus `error_transition_key` and a matching transition. Boolean
+`reduce` with `mode: "all"` requires boolean items and returns false for empty
+arrays. Validate the configured required questions instead of merely iterating
+whatever answers an external API returned.
+
+Full settings and provider-neutral examples: [workflow-data-transformations.md](../../docs/workflow-data-transformations.md).
+
 #### 2. HTTP Request Mode (`action_type: "http_request"`)
 
 Used to make generic synchronous HTTP calls to external systems (CRM, ERP, custom APIs).
@@ -775,16 +1273,29 @@ Used to make generic synchronous HTTP calls to external systems (CRM, ERP, custo
 For new pipelines, an authenticated external HTTP call MUST be modeled as an
 `outbound_webhook` with `config.auth_secret_name`. Do not use this action mode
 with `Authorization`, `auth_token`, literal credentials, or `{{secrets.*}}`
-placeholders. The legacy environment-variable placeholder mechanism is retained
-only for backward compatibility with existing pipelines.
+placeholders. System-secret placeholders are rejected at runtime with a case-insensitive
+`secrets` namespace check, including existing pipelines. Migrate authenticated calls to an organization-managed
+secret via `outbound_webhook.config.auth_secret_name` and its `allowed_origins`.
+
+HTTP requests use the shared outbound policy: production requires HTTPS and
+globally routable destination IPs (including rejection of CGNAT/shared address
+space), validates all DNS answers and pins the connection to a validated IP. Redirects and environment proxies are disabled; the `Host` header
+is derived from the validated URL. Response bodies are limited to 1 MiB both
+on the wire and after decompression. Debug mode retains the existing policy
+exception for HTTP and private development destinations.
 
 Config fields:
 - `url`: target URL (supports placeholders)
 - `method`: HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"DELETE"`)
 - `headers`: headers dictionary for non-sensitive/static headers. Do not put credentials or `{{secrets.*}}` placeholders in authenticated outbound requests.
 - `body` or `body_mapping`: payload definition
+  HEAD/DELETE/OPTIONS omit the JSON body and automatic Content-Type when body
+  and body_mapping are absent/null. Explicit bodies, including `{}`, remain
+  supported; an explicitly configured Content-Type is preserved. POST/PUT
+  retain their existing empty-object default.
 - `query_params` or `query_params_mapping`: query parameters
 - `response_mapping`: maps response JSON keys to target context paths
+- `timeout`: total seconds per attempt, including DNS, connection and response reading; default 15. Must be finite and greater than 0, up to 60. Invalid values fail before DNS; timed-out responses do not update context. Configured retries each receive their own deadline.
 
 Example:
 ```json
@@ -832,6 +1343,10 @@ Config fields:
 - `action`: provider-specific method (e.g., `"create_vendor"`, `"create_bill"`, `"post_bill"`)
 - `inputs`: inputs mapped from the context to the adapter requirements
 - `outputs`: output mapping from integration results back to target context paths
+  External adapters accept omitted/null outputs. A configured mapping must be
+  an object of string paths and is checked before invoking the provider. A
+  completed result without output_data maps missing keys to null; failed/waiting
+  results do not publish outputs or a success audit.
 
 Supported integrations:
 - **`provider: "colba"`**:
@@ -846,6 +1361,15 @@ Supported integrations:
 - **`provider: "xero"` & `provider: "softledger"`**:
   - `action: "post_bill"`
   - `action: "post_purchase_order"`
+- **CMS & CRM marketing connectors** (credentials resolved from Organization Secrets via `inputs.auth_secret_name` or the provider's default secret name, with `allowed_origins` enforced):
+  - **`provider: "wordpress"`** (default secret `WORDPRESS_APP_PASSWORD`, `username:app_password` or JSON): `get_post`, `create_post`, `update_post` (requires `site_url`).
+  - **`provider: "webflow"`** (default secret `WEBFLOW_API_TOKEN`, Bearer): `list_collection_items`, `create_item`, `update_item`, `publish_items` (requires `collection_id`).
+  - **`provider: "ghost"`** (default secret `GHOST_ADMIN_KEY`, `id:hex_secret` or Content API key for `get_post`): `get_post`, `create_post`, `update_post` (requires `site_url`).
+  - **`provider: "strapi"`** (default secret `STRAPI_API_TOKEN`, Bearer): `get_entry`, `create_entry`, `update_entry` (requires `site_url`, `content_type`).
+  - **`provider: "pipedrive"`** (default secret `PIPEDRIVE_API_TOKEN`): `upsert_person`, `create_deal`, `update_deal_stage`.
+  - **`provider: "hubspot"`** (default secret `HUBSPOT_ACCESS_TOKEN`, Private App Bearer): `upsert_contact`, `create_deal`, `create_note`.
+  - **`provider: "attio"`** (default secret `ATTIO_ACCESS_TOKEN`, Bearer): `upsert_record`, `create_deal`.
+  - **`provider: "zoho_crm"`** (default secret `ZOHO_CRM_CREDENTIALS`, JSON with `refresh_token`/`client_id`/`client_secret`/`accounts_domain` or raw `access_token`): `upsert_contact`, `create_deal`.
 
 ##### Telegram channel publication (`provider: "telegram"`)
 
@@ -909,6 +1433,78 @@ The action reports completion after durable enqueue. It does not wait for Telegr
 
 The reusable production blueprint `Telegram Channel Publication with Approval` follows this pattern. It assigns approval to organization job title `publisher`, collects one required `text` field, and leaves the channel ID unset unless the production installer receives `--channel-id` or `TELEGRAM_CHANNEL_ID`.
 
+##### Generate an XLSX report and email it
+
+Use an `action` with `provider: "colba"` and `action: "generate_report"`.
+First prepare and save the desired report in Reports. Copy its pipeline ID,
+filters, selected columns and optional `sheet_by` into `config.report`; the
+action stores this snapshot, not a live reference to the personal preset.
+In both editors, select **Generate Report** and choose a saved set; selecting a
+set again explicitly refreshes the snapshot. Runtime requires the process
+initiator (the schedule creator for scheduled starts) to remain an active,
+non-bot administrator or superadministrator in the same organization. Only
+organization administrators can modify a pipeline containing this action;
+download of generated report files is limited to report administrators.
+
+The action returns `file_id`, `row_count`, `as_of`, `timezone` and resolved
+`periods` under `step_results.<node-id>`. Its XLSX is linked to the same
+process, and both file metadata and bytes commit or roll back with that process.
+The workbook is bounded by the existing report limits and `FILE_STORAGE_MAX_BYTES`.
+An email action may select this preceding report or provide its file path in
+`attachment_fields`. A recipient can be an external email address. Queue
+admission does not confirm SMTP delivery; check the delivery status.
+
+Relative date conditions can be `yesterday`, `previous_week`, `previous_month`,
+`current_week`, `current_month`, or `last_N_days` with N from 1 to 3660.
+Last-N excludes the current day; weeks start Monday. Dates use the organization
+timezone. Scheduled runs anchor the period to the scheduled occurrence, including
+when execution is delayed; manual runs use process creation time. The chosen
+reference and resolved period bounds are saved in the node result.
+
+This example has been checked with `validate_pipeline_schema`. Replace the
+source pipeline ID and recipient; its date filter concerns process creation time.
+For a declared date field, use `field_filters` as a JSON string containing an
+array such as `[{"field":"work_date","operator":"relative","value":"previous_month"}]`.
+Validation of a saved field name against the source template happens at runtime.
+
+```json
+{
+  "start_node_id": "10000000-0000-4000-8000-000000000001",
+  "nodes": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "name": "Generate report",
+      "type": "action",
+      "config": {
+        "action_type": "integration", "provider": "colba", "action": "generate_report",
+        "report": {
+          "name": "Previous month",
+          "pipeline_id": "20000000-0000-4000-8000-000000000001",
+          "filters": {"started_from": "relative:previous_month:start", "started_to": "relative:previous_month:end"}
+        }
+      },
+      "transitions": {"default": "10000000-0000-4000-8000-000000000002"}
+    },
+    {
+      "id": "10000000-0000-4000-8000-000000000002",
+      "name": "Send report",
+      "type": "action",
+      "config": {
+        "action_type": "integration", "provider": "colba", "action": "send_email",
+        "recipient_email": "recipient@example.com", "subject": "Monthly report", "message": "The report is attached.",
+        "attachment_fields": ["step_results.10000000-0000-4000-8000-000000000001.file_id"]
+      },
+      "transitions": {"default": "10000000-0000-4000-8000-000000000003"}
+    },
+    {"id": "10000000-0000-4000-8000-000000000003", "name": "Done", "type": "end"}
+  ]
+}
+```
+
+Configure the existing workflow schedule with an IANA timezone and a suitable
+cron expression. Test it with Run Now, verify the resulting period and delivery
+status before enabling routine delivery.
+
 ##### Workflow Email Action (`provider: "colba"`, `action: "send_email"`)
 
 Use this action to build an email from resolved process values and place it in
@@ -946,6 +1542,16 @@ value must be one strict email address. For public form data, set
 pipelines should use `email_fields`; `transmitted_fields` is a legacy alias.
 Select only the required process data and never expose passwords, tokens,
 organization secrets, or unnecessary personal data.
+
+Optional `attachment_fields` is null, omitted, or a list of up to ten context paths. Each path
+must resolve to a stored-file UUID or a list of UUIDs; missing or malformed
+values fail the action instead of sending a message without its attachment.
+Only files linked to the same process, tenant, and organization can be loaded
+by the delivery worker. Delivery also enforces the configured total file-size
+limit. For example, `"attachment_fields": ["step_results.10000000-0000-4000-8000-000000000001.file_id"]`
+selects a file that a previous node actually created and linked to this process.
+Queue admission alone does not guarantee that the attachment exists or that the
+email has been delivered: inspect the delivery status for permanent errors.
 
 Limits are 255 characters for the subject, 20,000 for the message, 2,000 for
 the signature, 50 selected fields, and 65,536 bytes for the serialized email
@@ -1076,7 +1682,7 @@ Example:
 #### Placeholder and Secrets Resolution
 
 The `action` node dynamically resolves placeholders wrapped in `{{ ... }}` within configuration strings:
-- `{{secrets.KEY_NAME}}` looks up `KEY_NAME` in environment variables. This is a legacy mechanism and MUST NOT be used for credentials in new pipelines.
+- `{{secrets.KEY_NAME}}` is rejected at runtime. Workflow configuration cannot read system environment variables or application settings. For authenticated outbound calls, use an organization-managed secret through `outbound_webhook.config.auth_secret_name` with `allowed_origins`.
 - `{{metadata.key}}` looks up `key` in `context.metadata`.
 - `{{initial_payload.key}}` looks up `key` in `context.initial_payload`.
 - `{{step_results.node_id.key}}` looks up nested keys in step results.
@@ -1110,6 +1716,14 @@ Rules:
 ### `outbound_webhook`
 
 Use `outbound_webhook` when you need a generic HTTP callback.
+
+Response handling (runtime and both visual editor surfaces):
+- `payload_defaults`: an object of constant request parameters; `payload_mapping` values take precedence.
+- `response_mapping`: maps response JSON dot paths to `initial_payload.<path>` targets. All sources must exist. Targets must not overlap or write protected aggregate results, metadata or credential paths. Mapping is atomic; invalid JSON or missing fields cannot publish partial outputs. Response bodies are read as raw streams. Both wire and decoded bodies are limited to 1 MiB; gzip and zlib-wrapped deflate are decoded with bounded output. Unsupported encodings, truncated streams and trailing compressed data are rejected. Source paths can index arrays, e.g. `items.0.id`.
+- `failure_transition`: optional explicit transition key for HTTP/JSON/mapping failures. It must exist in the node's transitions. DNS lookup failures also use this transition. Outbound-policy violations remain fatal and never send a request. Omit it to preserve failure/manual retry behavior.
+- `error_output_target`: optional `initial_payload.<path>` for the actual integration error when `failure_transition` is configured. A mapping failure is recorded in `error_output_error` and does not prevent the error transition. Optional settings can be omitted or null; an empty error target disables that output.
+- `timeout`: seconds, clamped to 1–60; default 15.
+- Mapped values are saved in the configured payload targets. Full responses are not duplicated by default. Set `store_response: true` to retain `step_results[node_id].response_json` up to 64 KiB; larger responses record `response_omitted: true`. Automated integration events use `actor_type: system`, without a human actor; do not submit a human task to record an external model's response.
 
 Example:
 
@@ -1198,11 +1812,10 @@ It is not a replacement for deterministic routing when a simple `condition` or f
 `llm_request` requires:
 - a database session,
 - `metadata.organization_id` in process context,
-- organization LLM settings enabled,
-- a configured default provider in organization settings,
-- active provider credentials.
+- organization LLM settings not explicitly disabled,
+- a valid organization default provider with active credentials, or an available platform fallback when no organization providers are configured.
 
-If any of these are missing, the node fails unless `on_error: "transition"` is configured.
+Provider configuration failures follow `on_error`. Invalid node configuration or missing process/tenant/organization context can fail before error routing.
 
 Supported config fields:
 - `prompt_source`
@@ -1212,10 +1825,12 @@ Supported config fields:
 - `system_prompt`
 - `output_target`
 - `response_format`
-- `temperature`
-- `max_tokens`
+- `output_enum`
+- `output_fields` (display metadata for downstream steps)
 - `on_error`
 - `error_transition_key`
+
+The provider and model are selected from organization settings (or the platform fallback), not node config. Node-level `model`, `temperature`, and `max_tokens` are legacy metadata and are ignored by the handler. Output tokens use the server's `LLM_NODE_MAX_OUTPUT_TOKENS` limit. Both node editors preserve legacy metadata and show these stored generation settings as read-only.
 
 ### Prompt sources
 
@@ -1227,7 +1842,7 @@ Supported config fields:
 | `context_field` | `prompt_field` | Reads a value from runtime context and sends it as the prompt. |
 | `template` | `template_prompt` | Renders a small handlebars-like template using runtime context. Best default for generated pipelines. |
 
-Use `template` for most pipeline JSON generation because it is explicit and inspectable.
+Use `template` for most pipeline JSON generation because it is explicit and inspectable. The selected user prompt must resolve to non-empty text; `system_prompt` alone does not satisfy this requirement.
 
 ### Template context
 
@@ -1309,7 +1924,7 @@ Output metrics written into `submitted_data` / `step_results[node_id]`:
 | `response_format` | Stored value |
 | :--- | :--- |
 | `json` | Stores the provider JSON response as an object. |
-| `text` | Stores `assistant_message` if present, otherwise JSON-stringifies the response. |
+| `text` | Stores a plain text response unchanged. For structured responses, stores a string `assistant_message` if present, otherwise JSON-stringifies the response. |
 
 Prefer `json` when a later node will branch on a structured field. Prefer `text` when the output is only displayed to a human.
 
@@ -1321,8 +1936,10 @@ Prefer `json` when a later node will branch on a structured field. Prefer `text`
 ### Output Enum Validation
 
 To enforce that the LLM response is valid against a strict set of values, configure `output_enum` under `config`:
-- `path` (string): The dot-notation path inside the LLM JSON response where the value is located (e.g. `assistant_message` or `result.status`).
-- `values` (array of strings): An array of allowed string values (e.g. `["low", "medium", "high"]`).
+- `path` (string): The dot-notation path inside the LLM JSON response where the value is located (e.g. `assistant_message` or `result.status`). Defaults to `assistant_message` when omitted.
+- `values` (array of strings): 1–100 allowed string values, each at most 500 characters (e.g. `["low", "medium", "high"]`). Matching is exact, including whitespace.
+
+An `output_enum` forces structured JSON generation, while `response_format` still determines the stored value. For text storage this means extracting `assistant_message` or serializing the structured response. Enum settings do not generate instructions automatically; include the intended response structure and allowed values in the prompt.
 
 If validation fails, the behavior is determined by `on_error`:
 - If `on_error` is `"transition"`, the node routes to `error_transition_key` and saves the validation error message.
@@ -1393,8 +2010,6 @@ If `on_error: "transition"` is used, include a matching transition key:
     "system_prompt": "Return concise JSON only.",
     "output_target": "llm.summary",
     "response_format": "json",
-    "temperature": 0.2,
-    "max_tokens": 800,
     "on_error": "transition",
     "error_transition_key": "llm_error"
   },
@@ -1633,9 +2248,32 @@ Do **not** use it as a replacement for `approval_request` (which is for Colba me
 | `timeout_minutes` | integer | No (default: unlimited) | Optional minutes before the token expires. If omitted, the token never expires and waits indefinitely for an external callback. |
 | `target_url` | string | webhook only | Full HTTPS/HTTP URL to POST the callback invitation to. Must be a public internet address. Internal/private IP ranges are blocked. |
 | `recipient_email` | string | email only | Email address to send the callback instructions to. |
-| `secret_name` | string | No | Name of an organization secret to use for HMAC signing. Its allowed origins must include `target_url`. If set, `X-Callback-Secret` (or `secret_header`) is attached to the webhook delivery. |
+| `secret_name` | string | No | Name of an organization secret used as a shared header value, not an HMAC signature. Its allowed origins must include `target_url` for webhook delivery. The incoming callback must supply the same value in `X-Callback-Secret` (or `secret_header`). |
 | `secret_header` | string | No | Custom header name for the secret (default: `X-Callback-Secret`). |
-| `payload_schema` | object | No | JSON Schema (draft-07) to validate the callback payload before resuming the process. |
+| `payload_schema` | object / boolean | No | JSON Schema (draft-07) to validate the callback payload before resuming the process. |
+
+The editable callback lifetime is `timeout_minutes` (1–525600); the legacy
+`timeout_seconds` field is ignored by runtime and must not be treated as a
+working timeout. Omitted/null minutes mean indefinite waiting. The editor
+preserves old JSON on open and removes `timeout_minutes` on explicit clear.
+
+Incoming callbacks require `status: "completed"` or `status: "failed"`. Schema
+validation applies to the unwrapped `result`/`data`/`payload`/`content`, not the
+status wrapper. A truthy legacy `schema_validation` takes precedence over
+`payload_schema`; an empty object/array alias falls back to `payload_schema`.
+Explicit editor schema changes write `payload_schema` and remove the alias;
+clearing removes both keys. Draft-07 boolean schemas remain compatible, but a
+false schema is skipped by the current route's truthiness check. Do not rely
+on `false` to reject every payload. Invalid JSON remains an editable draft and
+must be fixed before running. The editor checks JSON/root shape; the callback
+route validates the full schema at submission time.
+
+`max_validation_attempts` defaults to 3; the editor supports positive whole
+values from 1 to 10. At the configured limit, schema failures mark the token
+failed. Expired tokens use the `timeout` transition; reused tokens are rejected.
+Changing delivery mode explicitly clears the previous URL/email, while merely
+opening the editor preserves unused/unknown saved fields. API method/header/body
+settings from outbound HTTP actions do not configure a callback-wait node.
 
 #### Indefinite Token Timeout Behavior (Important for MCP Agents)
 
@@ -2192,7 +2830,7 @@ Check:
 - `approval_request`: `assignment_target` must exist.
 - `task`: `assignment_target` must exist, and `actions` array is **mandatory** (no default actions).
 - `condition`: must have both `true` and `false` transitions, and must use single `field`/`operator`/`value` (or `expression`) config (not `conditions[]` array).
-- `action`: `action_type` must be one of `"mutate_context"`, `"http_request"`, or `"integration"`. If `action_type: "integration"`, `provider` and `action` must be present (and if `provider: "colba"` / `action: "create_document"`, `document_type` must be present).
+- `action`: `action_type` must be one of `"mutate_context"`, `"http_request"`, or `"integration"`. If `action_type: "integration"`, `provider` and `action` must be present (if `provider: "colba"` / `action: "create_document"`, `document_type` must be present; if `action: "generate_report"`, `config.report` must be a valid snapshot; if `action: "send_email"`, `attachment_fields` must be `null`, omitted, or a list of up to 10 non-empty paths).
 - `llm_request`: prompt source-specific requirements must be present. If `output_enum` is used, `path` and `values` must be present, and `on_error`/`error_transition_key` should be configured for graceful handling.
 - `escalations` (on `approval_request`/`task`): each entry must have `wait_minutes` and a valid `action` (`"notify"`, `"substitute"`, `"transition"`). Entries with `"transition"` must specify a `transition_key` matching an actual transition on the node.
 - `outbound_webhook`: `url` must be present.
@@ -2421,6 +3059,7 @@ Before returning or saving the JSON, verify:
 - every non-terminal node has at least one transition,
 - every `approval_request` and `task` has `assignment_target`,
 - `task` nodes have explicit `actions` defined,
+- correction/rework/send-back steps use `task`, with only intended editable fields, an explicit assignee, and a completion action; approval/rework flows return to fresh human approval rather than duplicate an intake form,
 - legacy typed nodes (`create_po`, `create_invoice`, `create_vendor`, `outbound_integration`) are NOT used for new pipelines; `action` with `action_type` is used instead,
 - `action` nodes with `action_type: "integration"` specify `provider`, `action`, and `document_type`,
 - every `condition` has `true` and `false` transitions and uses valid config fields (no `conditions[]` arrays),
@@ -2487,6 +3126,25 @@ planning -> discover -> model -> draft -> validate -> preview -> hitl
 `awaiting_clarification`, `failed`, and `partially_completed` are explicit alternate states. A failed
 run may restart at `planning`; completed and partially completed runs are terminal.
 
+Recording context, drafts, mutations, or approval references does **not** advance the run state.
+Call `transition_agent_run(run_id, state)` explicitly at each stage of the legal flow above.
+After post-apply verification, move to `verifying` (or `verify`) or `report` before recording
+successful completion. Do not skip lifecycle stages to repair an incomplete audit.
+
+`record_agent_verification` requires a top-level boolean `success` or `is_valid` in `report`:
+
+```json
+{"success": true, "summary": "Approved change applied; post-apply checks passed"}
+```
+
+For partial completion use `{"success": false, "partial": true}`; for failure use
+`{"success": false}`. If both `success` and `is_valid` are supplied, they must agree.
+`partial`, when supplied, must also be boolean. A `status: "completed"` string or a nested
+`checks.is_valid` does not replace the top-level outcome. Additional report details are preserved.
+Invalid report data returns HTTP 422; an illegal state transition returns HTTP 409 with the
+current and requested states. Neither error completes the audit run.
+
+
 ### Dynamic field rule examples
 
 ```json
@@ -2533,3 +3191,57 @@ bounded to 200 steps.
 error code, attempt count, and `execution_retryable`. Only transient server failures are retryable,
 with at most three execution attempts. Validation and permission failures are terminal and require a
 corrected mutation rather than replaying the same approval.
+
+
+### Prominent report on a human task
+
+A task can display any readable report above its tabs and editable form.
+Configure `report_field` with the top-level process payload field name and an
+optional `report_title`. Both settings are strings and available in both editors.
+The report is read-only and remains visible on every tab. Its field must be
+included in the task's allowed display data (`display_fields`). Plain strings
+preserve line breaks; absent or empty string values hide the section.
+
+For an exceptions-only table, store a versioned object in that payload field:
+
+```json
+{
+  "kind": "review",
+  "version": 1,
+  "items": [
+    {"field": "holes", "label": "Opis otworów", "status": "mismatch"},
+    {"field": "material", "label": "Materiał", "status": "missing_data"},
+    {"field": "width", "label": "Szerokość (mm)", "status": "uncertain"}
+  ]
+}
+```
+
+Include only checks that require manual attention. Statuses are `mismatch`,
+`missing_data` and `uncertain` (including a match below the acceptance threshold).
+The UI supplies PL/RU/EN reason text, category counts and filters, with mismatches
+first and stacked rows on mobile. Labels come from the pipeline. An empty item
+list states that no items require manual review; it does not assert correctness.
+Unsupported report versions or malformed rows show a manual review instruction
+instead of silently omitting failures. Technical scores belong in diagnostics,
+not in this object.
+
+```json
+{
+  "report_field": "verification_report",
+  "report_title": "Verification results",
+  "display_fields": ["verification_report", "order_number"]
+}
+```
+
+An outbound node can map a service response such as `report` to
+`initial_payload.verification_report`. The UI has no dependency on the service,
+model, tenant or field name. Model parameters belong in `payload_defaults`,
+not hardcoded editor controls.
+
+
+HTTP editor contracts are distinct: `outbound_webhook` sends `payload_mapping`
+and maps responses as source JSON path → `initial_payload` target. An
+`action` with `action_type: http_request` sends `body_mapping` and retains its
+legacy response mapping direction: process target → source JSON path. The
+editor shows the appropriate contract. Incomplete JSON drafts block modal and
+pipeline saving; object settings are also checked by backend graph validation.

@@ -6,6 +6,87 @@ This document tracks updates, new tools, and changes made to the Colba Model Con
 > **MCP Client Schema Reloading**:
 > Since MCP clients (like Claude Desktop, Cursor, or peer agents) cache the tool definitions schema on connection, **you must restart your client (or reload the MCP server)** whenever new tools are added for them to appear in your available tools list.
 
+## [2026-12-08] - Scheduled XLSX report actions
+
+- The existing Colba integration action supports `generate_report` with a
+  copied report selection; `send_email` supports explicit attachment paths.
+- `validate_pipeline_schema` checks report snapshots and email attachment paths.
+  The [workflow rules](workflow_json_creation.md#generate-an-xlsx-report-and-email-it)
+  include a validated example and authorization, timezone and delivery details.
+- Requires migration `20261208_report_inline_files` and restarted workers. This
+  is a repository change; no production pipeline was created or deployed.
+
+## [2026-10-05] - Generic Action data transformations and prepared Outbound bodies
+
+- Existing `action_type: "mutate_context"` supports `build`, `convert`,
+  `parse_json`, `stringify_json`, `entries`, `map`, `filter`, `reduce`, `file_encode`, and
+  `delete`, including typed templates and bounded, atomic transformations.
+- Existing `outbound_webhook` accepts `body_source` to send a prepared JSON
+  object/array without a wrapper. GET and conflicting mappings/defaults are
+  rejected. Existing URL policies, organization secrets and system response
+  attribution remain in force.
+- Both visual editor surfaces expose the operations and file settings; complex
+  expressions are entered as JSON templates. Provider addresses, models,
+  questions and thresholds belong in pipeline configuration, not application code.
+- Updated the [workflow generation rules](workflow_json_creation.md#structured-api-data-preparation)
+  consumed by `get_pipeline_generation_rules`. See the
+  [full specification](../../docs/workflow-data-transformations.md) for settings,
+  file ownership, limits, error routes and provider-neutral examples.
+- Implemented and tested in the local repository: backend 96 tests, frontend
+  4 unit checks and 3 browser scenarios passed; frontend build passed. Actual
+  Mac Ollama request/response was verified. No live pipeline or production
+  deployment was changed. Release requires backend/frontend, Pillow/pypdfium2,
+  and updated MCP documentation. No MCP tool schema or new node type was added.
+
+### Operator-report follow-up (local rollout, 2026-10-05)
+
+- Added strict boolean `filter` and lazy `$if` templates with runtime, graph
+  validation and both editor surfaces. Reports list only failed required checks,
+  with form labels and one short cause: mismatch, missing evidence or uncertain
+  confirmation. Answer/confidence and raw distributions remain diagnostic data.
+- Simplified the local decision-API draft to direct per-field verification
+  instructions. Its acceptance predicate and threshold are preserved. Explicit
+  task display fields keep intermediate model data out of the operator context.
+- Updated the local Elmetal pilot template and refreshed two compatible open
+  reports from saved answers; two other saved response contracts were skipped.
+  The local worker was restarted; no model calls, notifications or production
+  changes were made. Backups precede transactional updates.
+- Validation: 570 workflow tests passed (one skipped), four frontend unit checks,
+  six browser scenarios and frontend build; database readback confirms unchanged
+  business values, acceptance, active task status and running execution graphs.
+
+### Review table follow-up (local rollout, 2026-10-05)
+
+- Versioned report payloads render a localized two-column table with category
+  counts, working filters and discrepancies first. Mobile rows stack vertically.
+  Plain-text error reports remain supported; invalid structures require manual review.
+- Updated the local pilot template and two open reports with a separate backup.
+  Saved business data, native answers and acceptance remain unchanged, and API
+  display resolution preserves the structured report. Other contracts were skipped.
+- Validation: 82 transformation/report tests, six browser scenarios and frontend
+  build pass; light/dark desktop and mobile screenshots inspected.
+
+## [2026-09-26] - `process_aggregate` agent guidance and validation
+
+- Added `process_aggregate` to the official workflow JSON generation guide used
+  by `get_pipeline_generation_rules`, including its completed-process-only
+  source contract, row modes, selection, grouping, metrics, output mappings,
+  limits, snapshots, and required `default`, `empty`, and `invalid_data` routes.
+- Added the node to `validate_pipeline_schema`'s supported node types and made
+  that validator run the shared node-config validation and require all three
+  outcome transitions.
+- No MCP tool input/output schema changed; clients do not need a schema restart.
+
+## [2026-09-24] - Quiet human tasks in pipeline guidance
+
+The `get_pipeline_generation_rules` documentation now describes the optional
+`task.config.notify_assignee` boolean. Set it to `false` when an assigned task
+must be visible and actionable immediately without assignment notifications,
+daily reminders, or assignee escalation notifications. The default is `true`.
+The guide includes a monthly report reconciliation example and clarifies that
+the operator closes each process through an explicit task action. This changes
+documentation only; the MCP tool schema is unchanged.
+
 ## [2026-09-02] - Automated Workflow Schedules (Cron Engine & Execution Tools)
 
 ### New MCP Tools
