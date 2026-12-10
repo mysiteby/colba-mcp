@@ -178,7 +178,7 @@ async def handle_mcp_call(coro, ctx: Optional[Context] = None):
 @mcp.tool()
 async def list_pipelines(status: Optional[str] = None, ctx: Context = None) -> Any:
     """
-    Get a list of available workflow templates/pipelines.
+    Get a list of available workflow automation templates/pipelines.
     status: Optional filter: 'active' (default), 'draft', 'archived', or 'all'. Pass 'all' or 'draft' to include draft pipelines.
     Returns: List of pipeline templates with their required header schemas.
     Note: Always use the 'id' field (and not the legacy 'pipeline_id' field) to start a process or archive a pipeline.
@@ -201,7 +201,7 @@ async def start_process(
     ctx: Context = None,
 ) -> Any:
     """
-    Start a new workflow process under a template.
+    Start a new workflow automation process under a template.
     template_id: UUID of the workflow template (MUST use the 'id' field from list_pipelines, NOT 'pipeline_id').
     payload: Input data matching the template's header_schema.
     idempotency_key: Optional UUID identifying one logical launch attempt. Reuse it only when retrying that attempt.
@@ -262,7 +262,7 @@ async def list_processes(
 @mcp.tool()
 async def list_pending_requests(limit: int = 50, offset: int = 0, ctx: Context = None) -> Any:
     """
-    List pending approval requests waiting for this member's decision.
+    List pending human-in-the-loop approval requests waiting for this member's decision (routed via web or Telegram approval bot).
     Includes the available_actions list for each request so you know valid statuses.
     limit: Max results to return (default: 50, max: 100).
     offset: Pagination offset (default: 0).
@@ -324,7 +324,7 @@ async def submit_decision(
     request_id: str, status: str, comment: Optional[str] = None, ctx: Context = None
 ) -> Any:
     """
-    Submit a decision on a pending approval request.
+    Submit a human-in-the-loop approval decision on a pending request (synced with web and Telegram approval bot).
     request_id: UUID of the pending approval request.
     status: MUST be one of the values from available_actions returned by
             get_request_details. Always call get_request_details first to obtain valid action IDs.
@@ -604,7 +604,7 @@ async def update_member(
 @mcp.tool()
 async def validate_pipeline_schema(pipeline_config: dict) -> Any:
     """
-    Dry-run validation for a workflow pipeline JSON structure.
+    Dry-run JSON process builder validation for a workflow automation pipeline JSON structure.
     Checks required root fields (start_node_id, nodes array), node uniqueness,
     valid transition targets, non-terminal node coverage, and supported node types.
     For process_aggregate nodes, also validates the shared node configuration
@@ -806,8 +806,8 @@ async def list_mcp_approvals(ctx: Context = None) -> Any:
 @mcp.tool()
 async def get_pipeline_generation_rules() -> Any:
     """
-    Get the official specification, validation rules, node type hierarchies, and schema guidelines
-    for generating new Colba workflow pipeline JSON configurations.
+    Get the official JSON process builder specification, validation rules, node type hierarchies,
+    and schema guidelines for generating new Colba workflow automation pipeline JSON configurations.
     Returns: Complete Markdown specification text to guide pipeline JSON creation.
     """
     return get_workflow_json_creation_doc()
@@ -823,7 +823,7 @@ async def create_pipeline(
     ctx: Context = None
 ) -> Any:
     """
-    Create a new workflow pipeline template in Colba.
+    Create a new workflow automation pipeline template in Colba using the JSON process builder.
     name: Human readable template name (e.g. 'Vendor Invoice Approval').
     pipeline_config: Complete JSON workflow configuration complying strictly with docs://skills/workflow_json_creation specification. Must contain start_node_id and valid nodes list. Call get_pipeline_generation_rules tool first to inspect the required format.
     description: Optional human-readable description.
@@ -1305,7 +1305,8 @@ def get_ksef_pipeline_agent_guide_resource() -> str:
 @mcp.tool()
 async def get_ksef_pipeline_guide() -> Any:
     """
-    Get the official Agent Guide for integrating and binding the Polish KSeF e-Invoicing node (action_type: 'integration', provider: 'colba', action: 'submit_ksef_invoice') in Colba workflow pipelines.
+    Get the official Agent Guide for Polish KSeF invoice submission and e-Invoicing workflow automation
+    (action_type: 'integration', provider: 'colba', action: 'submit_ksef_invoice') in Colba workflow pipelines.
     Returns: Complete Markdown documentation for KSeF pipeline integration.
     """
     return get_ksef_pipeline_agent_guide_doc()
