@@ -6,7 +6,8 @@ Official MCP server for **Colba** (`https://colba.pl`) — JSON-first business p
 - **Registry Manifest**: [`colba_mcp/server.json`](colba_mcp/server.json) (`pl.colba/colba`)
 - **LLM Entrypoint**: https://colba.pl/llms.txt
 - **Full LLM Reference**: https://colba.pl/llms-full.txt
-- **Workflow JSON Schema**: https://colba.pl/schemas/workflow.json
+- **Workflow JSON Schema**: https://colba.pl/workflow-schema.json
+- **Workflow Cookbooks & Agent Skills**: https://github.com/mysiteby/colba-workflows
 - **Workflow JSON Guide**: [`colba_mcp/docs/workflow_json_creation.md`](colba_mcp/docs/workflow_json_creation.md)
 
 ---
